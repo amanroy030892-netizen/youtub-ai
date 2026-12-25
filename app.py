@@ -1,0 +1,644 @@
+"""StoryCraft AI — All-in-One Single-File YouTube Storytelling Automation Web App.
+Upload this flat folder directly to GitHub and deploy free on Streamlit Community Cloud (share.streamlit.io).
+"""
+from __future__ import annotations
+
+import asyncio
+import csv
+import hashlib
+import io
+import json
+import os
+import random
+import re
+import shutil
+import sqlite3
+import subprocess
+import textwrap
+import time
+from datetime import datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, quote_plus
+
+import edge_tts
+import numpy as np
+import requests
+import streamlit as st
+from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFont
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import inch
+from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
+
+load_dotenv()
+
+st.set_page_config(
+    page_title="StoryCraft AI — Web Automation Studio",
+    page_icon="🎬",
+    layout="wide",
+)
+
+# ============================================================
+# Config & Constants
+# ============================================================
+BASE_DIR = Path(__file__).resolve().parent
+OUTPUT_DIR = BASE_DIR / "outputs"
+DB_PATH = BASE_DIR / "storycraft_history.db"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+SUB_NICHES = {
+    "Mystery & Unsolved Events": "cinematic moody noir lighting, atmospheric fog, historical mystery photography",
+    "History & Historical Storytelling": "epic historical documentary cinematography, golden hour drama, authentic period details",
+    "Psychology & Human Behavior": "minimalist editorial conceptual illustration, dramatic silhouettes, warm-cool contrast",
+    "Business Origin & Rise-and-Fall": "modern editorial documentary photography, sleek boardrooms, vintage archives (narrative only, no financial advice)",
+    "Philosophy & Stoicism Life Lessons": "serene marble sculpture aesthetic, warm candlelit library, timeless painterly lighting",
+}
+
+VOICE_PRESETS = {
+    "Hindi": ["hi-IN-MadhurNeural", "hi-IN-SwaraNeural"],
+    "English": ["en-IN-PrabhatNeural", "en-IN-NeerjaNeural", "en-US-AndrewMultilingualNeural", "en-GB-RyanNeural"],
+}
+
+
+def get_secret(key: str, default: str = "") -> str:
+    """Read from Streamlit Secrets, environment, or session state sidebar override."""
+    if st.session_state.get(f"cfg_{key}"):
+        return str(st.session_state[f"cfg_{key}"]).strip()
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return os.getenv(key, default).strip()
+
+
+# ============================================================
+# Local SQLite History (Deduplication + Analytics Feedback)
+# ============================================================
+def _conn() -> sqlite3.Connection:
+    c = sqlite3.connect(str(DB_PATH))
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init_db() -> None:
+    with _conn() as c:
+        c.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS stories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                topic_hash TEXT UNIQUE NOT NULL,
+                topic_title TEXT NOT NULL,
+                niche TEXT NOT NULL,
+                language TEXT NOT NULL,
+                hook_line TEXT,
+                script_json TEXT NOT NULL,
+                viral_json TEXT,
+                policy_json TEXT,
+                monetization_json TEXT,
+                long_video_path TEXT,
+                short_video_path TEXT,
+                thumbnail_path TEXT,
+                youtube_long_id TEXT,
+                youtube_short_id TEXT,
+                privacy_status TEXT DEFAULT 'private',
+                status TEXT DEFAULT 'generated'
+            );
+            CREATE TABLE IF NOT EXISTS metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recorded_at TEXT NOT NULL,
+                video_title TEXT NOT NULL,
+                niche TEXT,
+                language TEXT,
+                views INTEGER DEFAULT 0,
+                ctr_percent REAL DEFAULT 0.0,
+                retention_percent REAL DEFAULT 0.0,
+                subs_gained INTEGER DEFAULT 0,
+                notes TEXT
+            );
+            """
+        )
+
+
+def _topic_hash(title: str) -> str:
+    return hashlib.sha256(" ".join(title.lower().split()).encode("utf-8")).hexdigest()[:24]
+
+
+def get_existing_topics(limit: int = 40) -> list[str]:
+    init_db()
+    with _conn() as c:
+        return [r["topic_title"] for r in c.execute("SELECT topic_title FROM stories ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+
+
+def get_winning_patterns() -> str:
+    init_db()
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT video_title, niche, views, ctr_percent, retention_percent, notes FROM metrics ORDER BY (ctr_percent + retention_percent) DESC LIMIT 6"
+        ).fetchall()
+    if not rows:
+        return "No channel analytics yet. Focus on strong 3-5s curiosity-gap hooks and crisp pacing."
+    return "\n".join(
+        f"- {r['video_title']} [{r['niche']}]: {r['views']} views, CTR {r['ctr_percent']}%, Retention {r['retention_percent']}%. {r['notes'] or ''}"
+        for r in rows
+    )
+
+
+def save_story(pack: dict[str, Any]) -> int:
+    init_db()
+    now = datetime.utcnow().isoformat()
+    title = pack["script"].get("topic_title", "Untitled Story")
+    th = _topic_hash(title)
+    with _conn() as c:
+        if c.execute("SELECT 1 FROM stories WHERE topic_hash=?", (th,)).fetchone():
+            th = _topic_hash(f"{title}_{now}")
+        cur = c.execute(
+            """INSERT INTO stories (created_at, topic_hash, topic_title, niche, language, hook_line,
+               script_json, viral_json, policy_json, monetization_json, long_video_path, short_video_path,
+               thumbnail_path, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                now,
+                th,
+                title,
+                pack["niche"],
+                pack["language"],
+                pack["script"].get("hook_line", ""),
+                json.dumps(pack["script"], ensure_ascii=False),
+                json.dumps(pack["viral"], ensure_ascii=False),
+                json.dumps(pack["policy"], ensure_ascii=False),
+                json.dumps(pack["monetization"], ensure_ascii=False),
+                pack.get("long_result", {}).get("video_path", ""),
+                pack.get("short_result", {}).get("video_path", ""),
+                pack.get("thumbnail_path", ""),
+                pack["policy"].get("status", "WARNING"),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def list_stories(limit: int = 25) -> list[dict[str, Any]]:
+    init_db()
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM stories ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        for k in ("script_json", "viral_json", "policy_json", "monetization_json"):
+            try:
+                d[k.replace("_json", "")] = json.loads(d[k] or "{}")
+            except Exception:
+                d[k.replace("_json", "")] = {}
+        out.append(d)
+    return out
+
+
+# ============================================================
+# Multi-Provider Free LLM Wrapper (Gemini -> Groq -> OpenRouter)
+# ============================================================
+def _extract_json(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        m = re.search(r"(\{.*\})", cleaned, flags=re.DOTALL)
+        if m:
+            return json.loads(m.group(1))
+        raise ValueError("LLM did not return valid JSON.")
+
+
+def llm_json(prompt: str, system_prompt: str = "Return ONLY valid JSON.", temperature: float = 0.75) -> tuple[dict[str, Any], str]:
+    gemini_key = get_secret("GEMINI_API_KEY")
+    groq_key = get_secret("GROQ_API_KEY")
+    openrouter_key = get_secret("OPENROUTER_API_KEY")
+
+    providers = []
+    if gemini_key:
+        providers.append(("gemini", gemini_key))
+    if groq_key:
+        providers.append(("groq", groq_key))
+    if openrouter_key:
+        providers.append(("openrouter", openrouter_key))
+    if not providers:
+        raise RuntimeError("No free LLM API key configured. Enter GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY in the sidebar.")
+
+    errors = []
+    for name, key in providers:
+        for attempt in range(2):
+            try:
+                if name == "gemini":
+                    model = get_secret("GEMINI_MODEL", "gemini-2.5-flash")
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+                    payload = {
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "systemInstruction": {"parts": [{"text": system_prompt}]},
+                        "generationConfig": {"temperature": temperature, "responseMimeType": "application/json"},
+                    }
+                    r = requests.post(url, json=payload, timeout=90)
+                    r.raise_for_status()
+                    raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                elif name == "groq":
+                    model = get_secret("GROQ_MODEL", "llama-3.3-70b-versatile")
+                    r = requests.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                        json={"model": model, "temperature": temperature, "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]},
+                        timeout=90,
+                    )
+                    r.raise_for_status()
+                    raw = r.json()["choices"][0]["message"]["content"]
+                else:
+                    model = get_secret("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free")
+                    r = requests.post(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                        json={"model": model, "temperature": temperature, "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]},
+                        timeout=90,
+                    )
+                    r.raise_for_status()
+                    raw = r.json()["choices"][0]["message"]["content"]
+                return _extract_json(raw), name
+            except Exception as exc:
+                errors.append(f"{name}: {exc}")
+                time.sleep(1.5)
+    raise RuntimeError("All AI providers failed: " + " | ".join(errors))
+
+
+# ============================================================
+# 4-Agent AI Pipeline
+# ============================================================
+def run_all_agents(niche: str, language: str, target_mins: float, custom_topic: str, status_box) -> tuple[dict, dict, dict, dict, dict]:
+    existing = get_existing_topics()
+    patterns = get_winning_patterns()
+    style_hint = SUB_NICHES.get(niche, "cinematic documentary")
+    num_scenes = max(12, min(32, round((target_mins * 60) / 10)))
+    lang_rule = (
+        "Write all narration_text, hook_line, and short_cta in natural conversational Hindi (Devanagari). Keep visual_prompt fields in detailed English."
+        if language == "Hindi"
+        else "Write all narration_text, hook_line, and short_cta in crisp cinematic English. Keep visual_prompt fields in detailed English."
+    )
+    amazon_tag = get_secret("AMAZON_AFFILIATE_TAG_IN", "yourtag-21")
+    feedback = ""
+    script_d, viral_d, policy_d = {}, {}, {}
+    used = {}
+
+    for attempt in range(1, 4):
+        status_box.info(f"Agent 1 (Storyteller) — Attempt {attempt}/3...")
+        script_p = f"""Create an original, monetization-safe YouTube story pack.
+Niche: {niche} | Language: {language} | Style: {style_hint} | Scenes: {num_scenes}
+Topic Seed: {custom_topic if custom_topic and attempt == 1 else "Invent ONE fresh lesser-known story"}
+Avoid repeating: {existing[:20]}
+Winning patterns: {patterns}
+{feedback}
+{lang_rule}
+Rules: 3-5s curiosity-gap hook (no "Hello guys"), open loop every 4 scenes, NO medical/legal/financial advice.
+Return JSON:
+{{"topic_title":"str","core_angle":"str","hook_line":"str","bilingual_summary_other":"str",
+"scenes":[{{"scene_number":1,"narration_text":"14-20 words","visual_prompt":"detailed English image prompt, no text","camera_motion":"zoom_in|zoom_out|pan_left|pan_right"}}],
+"short_clip":{{"short_cta":"str","scenes":[{{"scene_number":1,"narration_text":"str","visual_prompt":"vertical 9:16 English prompt, no text","camera_motion":"zoom_in|zoom_out"}}]}}}}"""
+        script_d, p1 = llm_json(script_p, temperature=0.82)
+        used["story"] = p1
+
+        status_box.info("Agent 2 (Viral Growth & SEO)...")
+        viral_p = f"""Optimize packaging for YouTube storytelling video:
+Topic: {script_d.get('topic_title')} | Niche: {niche} | Language: {language}
+Hook: {script_d.get('hook_line')}
+Return JSON:
+{{"titles":["t1","t2","t3"],"thumbnail_image_prompt":"English 16:9 prompt no text","thumbnail_overlay_text":"2-3 words",
+"seo_description":"str","chapters":"00:00 The Hook\\n00:45 Backstory\\n02:15 Turning Point\\n03:45 Lesson",
+"tags":["tag1","tag2"],"hashtags":["#tag1","#tag2"],"short_title":"str","pinned_comment_poll":"Question + A/B/C"}}"""
+        viral_d, p2 = llm_json(viral_p, temperature=0.7)
+        used["viral"] = p2
+
+        status_box.info("Agent 3 (Policy Guard Audit)...")
+        narration = " ".join(s.get("narration_text", "") for s in script_d.get("scenes", []))
+        bad_hits = [w for w in ["cure cancer", "buy this stock", "double your money", "100% profit", "evade tax"] if w in narration.lower()]
+        pol_p = f"""Audit for YouTube Community Guidelines & Monetization (reject inauthentic/repetitive content, copyright risk, misleading clickbait, graphic violence, medical/legal/financial advice).
+Titles: {viral_d.get('titles')}
+Script: {narration[:3000]}
+Return JSON:
+{{"status":"PASS|WARNING|FAIL","risk_score":15,"ai_disclosure_required":true,"reasons":["str"],"exact_fixes":["str"]}}"""
+        policy_d, p3 = llm_json(pol_p, temperature=0.2)
+        used["policy"] = p3
+        if bad_hits:
+            policy_d["status"] = "FAIL"
+            policy_d["risk_score"] = 85
+            policy_d.setdefault("reasons", []).extend(bad_hits)
+        if policy_d.get("status") != "FAIL":
+            break
+        feedback = f"FIX POLICY FAILURES: {policy_d.get('reasons')} | {policy_d.get('exact_fixes')}"
+
+    status_box.info("Agent 4 (Monetization & Affiliates)...")
+    mon_p = f"""Suggest Day-1 monetization assets for: {script_d.get('topic_title')} ({niche}, {language}).
+Return JSON:
+{{"affiliate_items":[{{"product_name":"str","why_it_fits":"str","amazon_query":"str"}}],
+"affiliate_disclosure":"Disclosure: Some links may be affiliate links at no extra cost to you.",
+"description_top_block":"str","reels_caption":"str","sponsor_cold_email":"str"}}"""
+    mon_d, p4 = llm_json(mon_p, temperature=0.65)
+    used["monetization"] = p4
+    for item in mon_d.get("affiliate_items", []):
+        q = quote_plus(item.get("amazon_query") or item.get("product_name", "books"))
+        item["amazon_in_url"] = f"https://www.amazon.in/s?k={q}&tag={amazon_tag}"
+    return script_d, viral_d, policy_d, mon_d, used
+
+
+# ============================================================
+# Media Pipeline (TTS + Images + Ken Burns Video + PDF eBook)
+# ============================================================
+def gen_tts(text: str, voice: str, out_path: Path) -> Path:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    async def _run():
+        await edge_tts.Communicate(text=text.strip() or "...", voice=voice).save(str(out_path))
+    try:
+        asyncio.run(_run())
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(_run())
+        finally:
+            loop.close()
+    return out_path
+
+
+def gen_image(prompt: str, out_path: Path, width: int = 1280, height: int = 720, label: str = "") -> Path:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    seed = random.randint(1000, 999999)
+    try:
+        url = f"https://image.pollinations.ai/prompt/{quote(prompt + ', cinematic, no text, no watermark')}?width={width}&height={height}&seed={seed}&nologo=true"
+        r = requests.get(url, timeout=40)
+        r.raise_for_status()
+        img = Image.open(BytesIO(r.content)).convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+        img.save(str(out_path), "JPEG", quality=90)
+        return out_path
+    except Exception:
+        pass
+
+    hf_key = get_secret("HF_API_KEY")
+    if hf_key:
+        try:
+            r = requests.post(
+                "https://api-inference.huggingface.co/models/black-forest-labs/FLUX.1-schnell",
+                headers={"Authorization": f"Bearer {hf_key}"},
+                json={"inputs": prompt + ", cinematic, no text"},
+                timeout=45,
+            )
+            r.raise_for_status()
+            img = Image.open(BytesIO(r.content)).convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+            img.save(str(out_path), "JPEG", quality=90)
+            return out_path
+        except Exception:
+            pass
+
+    # Clean stylized local fallback so rendering never crashes
+    c1, c2 = random.choice([((15, 23, 42), (79, 70, 229)), ((28, 18, 36), (134, 65, 110)), ((16, 40, 36), (45, 120, 108))])
+    img = Image.new("RGB", (width, height), c1)
+    draw = ImageDraw.Draw(img)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        draw.line([(0, y), (width, y)], fill=(int(c1[0]*(1-t)+c2[0]*t), int(c1[1]*(1-t)+c2[1]*t), int(c1[2]*(1-t)+c2[2]*t)))
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", max(22, width // 36))
+    except Exception:
+        font = ImageFont.load_default()
+    draw.multiline_text((width // 2, height // 2), f"{label}\n" + "\n".join(textwrap.wrap(prompt[:100], 34)), fill=(240, 244, 250), font=font, anchor="mm", align="center")
+    img.save(str(out_path), "JPEG", quality=90)
+    return out_path
+
+
+def render_mp4(assets: list[dict], out_mp4: Path, width: int, height: int) -> dict[str, Any]:
+    from moviepy.editor import AudioFileClip, ImageClip, concatenate_videoclips
+    clips, auds = [], []
+    for i, a in enumerate(assets):
+        aud = AudioFileClip(a["audio"])
+        auds.append(aud)
+        dur = max(2.5, float(aud.duration) + 0.15)
+        img = Image.open(a["image"]).convert("RGB").resize((int(width * 1.1), int(height * 1.1)), Image.Resampling.LANCZOS)
+        arr = np.array(img)
+        sw, sh = img.size
+        def make_frame(t, _arr=arr, _dur=dur, _sw=sw, _sh=sh, _i=i):
+            p = max(0.0, min(1.0, t / _dur))
+            z = (1.0 + 0.07 * p) if _i % 2 == 0 else (1.07 - 0.07 * p)
+            cw, ch = int(_sw / z), int(_sh / z)
+            x0, y0 = (_sw - cw) // 2, (_sh - ch) // 2
+            crop = _arr[y0:y0+ch, x0:x0+cw]
+            return np.array(Image.fromarray(crop).resize((width, height), Image.Resampling.BILINEAR))
+        clip = ImageClip(make_frame, duration=dur).set_audio(aud)
+        if i > 0:
+            clip = clip.crossfadein(0.25)
+        clips.append(clip)
+    final = concatenate_videoclips(clips, method="compose", padding=-0.2)
+    final.write_videofile(str(out_mp4), fps=24, codec="libx264", audio_codec="aac", threads=2, logger=None)
+    dur_total = float(final.duration)
+    final.close()
+    for x in auds:
+        try: x.close()
+        except Exception: pass
+    return {"video_path": str(out_mp4), "duration_sec": round(dur_total, 1)}
+
+
+def build_ebook_pdf(stories: list[dict], out_pdf: Path, title: str) -> Path:
+    doc = SimpleDocTemplate(str(out_pdf), pagesize=A4, rightMargin=0.75*inch, leftMargin=0.75*inch, topMargin=0.75*inch, bottomMargin=0.75*inch)
+    styles = getSampleStyleSheet()
+    h_style = ParagraphStyle("H", parent=styles["Heading1"], textColor=colors.HexColor("#1E3A8A"))
+    b_style = ParagraphStyle("B", parent=styles["Normal"], fontSize=11, leading=16, spaceAfter=8)
+    elems = [Spacer(1, 2*inch), Paragraph(title, styles["Title"]), PageBreak()]
+    for i, s in enumerate(stories, 1):
+        elems.append(Paragraph(f"{i}. {s.get('topic_title', 'Story')}", h_style))
+        for sc in s.get("script", {}).get("scenes", []):
+            elems.append(Paragraph(sc.get("narration_text", "").replace("&", "&amp;"), b_style))
+        elems.append(PageBreak())
+    doc.build(elems)
+    return out_pdf
+
+
+def upload_youtube_api(video_path: Path, title: str, desc: str, tags: list[str], privacy: str, synthetic: bool, client_secrets_file: Path, token_file: Path) -> str:
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from googleapiclient.discovery import build
+    from googleapiclient.http import MediaFileUpload
+
+    SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+    creds = None
+    if token_file.exists():
+        creds = Credentials.from_authorized_user_file(str(token_file), SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not client_secrets_file.exists():
+                raise FileNotFoundError("Upload client_secrets.json in the YouTube tab first.")
+            flow = InstalledAppFlow.from_client_secrets_file(str(client_secrets_file), SCOPES)
+            creds = flow.run_local_server(port=0)
+        token_file.write_text(creds.to_json(), encoding="utf-8")
+    yt = build("youtube", "v3", credentials=creds)
+    body = {
+        "snippet": {"title": title[:100], "description": desc[:4900], "tags": tags[:20], "categoryId": "24"},
+        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False, "containsSyntheticMedia": bool(synthetic)},
+    }
+    media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True, mimetype="video/mp4")
+    req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
+    resp = None
+    while resp is None:
+        _, resp = req.next_chunk()
+    return resp.get("id", "")
+
+
+# ============================================================
+# Streamlit Web Dashboard UI
+# ============================================================
+init_db()
+
+with st.sidebar:
+    st.title("StoryCraft AI")
+    st.caption("Flat Single-Folder Web Studio")
+    niche = st.selectbox("Niche", list(SUB_NICHES.keys()))
+    language = st.radio("Language", ["Hindi", "English"], horizontal=True)
+    voice = st.selectbox("Voice (edge-tts)", VOICE_PRESETS[language])
+    target_mins = st.slider("Length (mins)", 2.0, 5.5, 4.0, 0.5)
+    custom_topic = st.text_input("Optional Topic Seed")
+    render_videos = st.checkbox("Render MP4 Videos", value=True)
+    st.divider()
+    st.subheader("Free AI Keys (Enter any 1)")
+    st.text_input("Gemini API Key", type="password", key="cfg_GEMINI_API_KEY", value=os.getenv("GEMINI_API_KEY", ""))
+    st.text_input("Groq API Key", type="password", key="cfg_GROQ_API_KEY", value=os.getenv("GROQ_API_KEY", ""))
+    st.text_input("OpenRouter API Key", type="password", key="cfg_OPENROUTER_API_KEY", value=os.getenv("OPENROUTER_API_KEY", ""))
+    st.text_input("Amazon India Tag", key="cfg_AMAZON_AFFILIATE_TAG_IN", value=os.getenv("AMAZON_AFFILIATE_TAG_IN", "yourtag-21"))
+
+tab_create, tab_yt, tab_monet, tab_hist = st.tabs(["1. Create Pack", "2. Link YouTube (Auto Upload)", "3. Monetize & eBook", "4. History"])
+
+with tab_create:
+    st.title("1-Click YouTube Storytelling Web App")
+    if st.button("🚀 Generate Full Video Pack (4 AI Agents)", type="primary", use_container_width=True):
+        box = st.empty()
+        try:
+            script_d, viral_d, policy_d, mon_d, used = run_all_agents(niche, language, target_mins, custom_topic, box)
+            run_dir = OUTPUT_DIR / datetime.now().strftime("%Y%m%d_%H%M%S")
+            run_dir.mkdir(parents=True, exist_ok=True)
+            thumb = gen_image(viral_d.get("thumbnail_image_prompt", script_d.get("topic_title", "story")), run_dir / "thumb.jpg", 1280, 720, "THUMBNAIL")
+            long_res, short_res = {}, {}
+            if render_videos:
+                scenes = script_d.get("scenes", [])
+                l_assets = []
+                prog = box.progress(0, text="Generating Long scenes...")
+                for i, sc in enumerate(scenes, 1):
+                    im = gen_image(sc.get("visual_prompt", "cinematic"), run_dir / f"l_{i}.jpg", 1280, 720, f"Scene {i}")
+                    au = gen_tts(sc.get("narration_text", ""), voice, run_dir / f"l_{i}.mp3")
+                    l_assets.append({"image": str(im), "audio": str(au)})
+                    prog.progress(i / max(1, len(scenes)), text=f"Long scene {i}/{len(scenes)}")
+                box.info("Rendering 16:9 Long video...")
+                long_res = render_mp4(l_assets, run_dir / "long_16x9.mp4", 1280, 720)
+
+                s_scenes = script_d.get("short_clip", {}).get("scenes", []) or scenes[:6]
+                s_assets = []
+                for i, sc in enumerate(s_scenes, 1):
+                    im = gen_image(sc.get("visual_prompt", "vertical cinematic"), run_dir / f"s_{i}.jpg", 720, 1280, f"Short {i}")
+                    au = gen_tts(sc.get("narration_text", ""), voice, run_dir / f"s_{i}.mp3")
+                    s_assets.append({"image": str(im), "audio": str(au)})
+                box.info("Rendering 9:16 Short video...")
+                short_res = render_mp4(s_assets, run_dir / "short_9x16.mp4", 720, 1280)
+
+            pack = {
+                "niche": niche, "language": language, "providers": used,
+                "script": script_d, "viral": viral_d, "policy": policy_d, "monetization": mon_d,
+                "thumbnail_path": str(thumb), "long_result": long_res, "short_result": short_res,
+            }
+            pack["id"] = save_story(pack)
+            st.session_state["pack"] = pack
+            box.success("Complete video pack generated!")
+        except Exception as e:
+            box.error(f"Error: {e}")
+
+    pack = st.session_state.get("pack")
+    if pack:
+        pol = pack["policy"]
+        if pol.get("status") == "PASS":
+            st.success(f"POLICY GUARD: PASS (Risk {pol.get('risk_score', 15)}/100)")
+        elif pol.get("status") == "WARNING":
+            st.warning(f"POLICY GUARD: WARNING (Risk {pol.get('risk_score', 40)}/100)")
+        else:
+            st.error(f"POLICY GUARD: FAIL (Risk {pol.get('risk_score', 80)}/100)")
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.subheader(pack["script"].get("topic_title", ""))
+            st.write(f"**Hook:** {pack['script'].get('hook_line', '')}")
+            st.write("**Titles:**", pack["viral"].get("titles", []))
+            st.text_area("SEO Description", value=f"{pack['monetization'].get('description_top_block','')}\n\n{pack['viral'].get('seo_description','')}\n\n{pack['viral'].get('chapters','')}", height=180)
+        with c2:
+            if Path(pack["thumbnail_path"]).exists():
+                st.image(pack["thumbnail_path"], caption="Thumbnail Preview")
+            lv = pack.get("long_result", {}).get("video_path", "")
+            if lv and Path(lv).exists():
+                st.video(lv)
+            sv = pack.get("short_result", {}).get("video_path", "")
+            if sv and Path(sv).exists():
+                st.video(sv)
+
+with tab_yt:
+    st.header("YouTube Linking & Safe Auto-Upload")
+    st.write("Upload your `client_secrets.json` (and optional `token.json` for cloud servers like Streamlit Community Cloud).")
+    cs_up = st.file_uploader("Upload client_secrets.json (from Google Cloud Console)", type=["json"])
+    if cs_up:
+        (BASE_DIR / "client_secrets.json").write_bytes(cs_up.getvalue())
+        st.success("client_secrets.json saved!")
+    tok_up = st.file_uploader("Upload token.json (generated once on PC for cloud auto-upload)", type=["json"])
+    if tok_up:
+        (BASE_DIR / "token.json").write_bytes(tok_up.getvalue())
+        st.success("token.json saved!")
+
+    privacy = st.selectbox("Default Privacy Status (Recommended: private)", ["private", "unlisted", "public"])
+    ai_flag = st.checkbox("Set 'Altered or synthetic content' disclosure (containsSyntheticMedia)", value=True)
+    if st.button("✅ Approve & Upload Current Pack to YouTube"):
+        p = st.session_state.get("pack")
+        if not p:
+            st.warning("Generate a pack in Tab 1 first.")
+        elif p["policy"].get("status") == "FAIL":
+            st.error("Blocked by Policy Guard (FAIL).")
+        elif not p.get("long_result", {}).get("video_path"):
+            st.warning("No rendered MP4 video found.")
+        else:
+            try:
+                vid = upload_youtube_api(
+                    Path(p["long_result"]["video_path"]),
+                    p["viral"].get("titles", [p["script"].get("topic_title", "Story")])[0],
+                    f"{p['monetization'].get('description_top_block','')}\n\n{p['viral'].get('seo_description','')}",
+                    p["viral"].get("tags", []),
+                    privacy,
+                    ai_flag,
+                    BASE_DIR / "client_secrets.json",
+                    BASE_DIR / "token.json",
+                )
+                st.success(f"Uploaded as {privacy.upper()}! Video ID: {vid}")
+            except Exception as e:
+                st.error(f"YouTube upload error: {e}")
+
+with tab_monet:
+    st.header("Early Monetization & 1-Click PDF eBook")
+    p = st.session_state.get("pack")
+    if p:
+        for it in p["monetization"].get("affiliate_items", []):
+            st.markdown(f"- **{it.get('product_name')}** — {it.get('why_it_fits')} ([Link]({it.get('amazon_in_url')}))")
+        st.text_area("Pinned Comment Poll", value=str(p["viral"].get("pinned_comment_poll", "")), height=90)
+        st.text_area("Instagram / FB Reels Caption", value=str(p["monetization"].get("reels_caption", "")), height=90)
+    if st.button("📚 Export All Saved Scripts as eBook PDF"):
+        all_s = list_stories(20)
+        if not all_s:
+            st.warning("Generate at least 1 story first.")
+        else:
+            pdf_p = OUTPUT_DIR / "StoryCraft_eBook.pdf"
+            build_ebook_pdf(all_s, pdf_p, "StoryCraft Stories Collection")
+            st.download_button("Download eBook PDF", data=pdf_p.read_bytes(), file_name="StoryCraft_eBook.pdf", mime="application/pdf")
+
+with tab_hist:
+    st.header("Saved Story History")
+    for s in list_stories(25):
+        with st.expander(f"#{s['id']} | {s['topic_title']} ({s['language']}) — {s['status']}"):
+            st.write(f"Created: {s['created_at']} | Hook: {s.get('hook_line','')}")
