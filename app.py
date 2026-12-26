@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import subprocess
 import textwrap
+import threading
 import time
 from datetime import datetime, timedelta
 from io import BytesIO
@@ -65,9 +66,12 @@ VOICE_PRESETS = {
 
 
 def get_secret(key: str, default: str = "") -> str:
-    """Read from Streamlit Secrets, environment, or session state sidebar override."""
-    if st.session_state.get(f"cfg_{key}"):
-        return str(st.session_state[f"cfg_{key}"]).strip()
+    """Read from session state (if active), Streamlit Secrets, or environment (thread-safe)."""
+    try:
+        if st.session_state.get(f"cfg_{key}"):
+            return str(st.session_state[f"cfg_{key}"]).strip()
+    except Exception:
+        pass
     try:
         if key in st.secrets:
             return str(st.secrets[key]).strip()
@@ -515,6 +519,98 @@ def upload_youtube_api(video_path: Path, title: str, desc: str, tags: list[str],
     return resp.get("id", "")
 
 
+
+# ============================================================
+# Background Job Runner (survives mobile app switching / reload)
+# ============================================================
+JOB_FILE = BASE_DIR / "job_status.json"
+
+
+@st.cache_resource
+def _get_job_lock() -> threading.Lock:
+    return threading.Lock()
+
+
+def read_job_status() -> dict[str, Any]:
+    if JOB_FILE.exists():
+        try:
+            return json.loads(JOB_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"state": "idle", "message": "", "progress": 0.0, "error": "", "pack": None, "updated_at": ""}
+
+
+def write_job_status(data: dict[str, Any]) -> None:
+    data["updated_at"] = datetime.now().strftime("%H:%M:%S")
+    tmp = JOB_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(JOB_FILE)
+
+
+class _BgStatusBox:
+    """Thread-safe status reporter writing progress directly to job_status.json."""
+    def info(self, msg: str) -> None:
+        st_data = read_job_status()
+        st_data.update({"state": "running", "message": msg, "error": ""})
+        write_job_status(st_data)
+
+    def progress(self, pct: float, text: str = ""):
+        st_data = read_job_status()
+        st_data.update({"state": "running", "message": text or st_data.get("message", ""), "progress": float(pct)})
+        write_job_status(st_data)
+        return self
+
+
+def _snapshot_secrets() -> dict[str, str]:
+    keys = ["GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "GEMINI_MODEL", "GROQ_MODEL", "OPENROUTER_MODEL", "HF_API_KEY", "AMAZON_AFFILIATE_TAG_IN"]
+    return {k: get_secret(k) for k in keys if get_secret(k)}
+
+
+def _bg_worker(niche: str, language: str, voice: str, target_mins: float, custom_topic: str, render_videos: bool, secrets_env: dict[str, str]) -> None:
+    # Inject secrets into os.environ for thread-safe access outside Streamlit ScriptRunContext
+    for k, v in secrets_env.items():
+        if v:
+            os.environ[k] = v
+    box = _BgStatusBox()
+    try:
+        box.progress(0.05, "Starting 4 AI Agents in background...")
+        script_d, viral_d, policy_d, mon_d, used = run_all_agents(niche, language, target_mins, custom_topic, box)
+        run_dir = OUTPUT_DIR / datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        box.progress(0.30, "Generating thumbnail image...")
+        thumb = gen_image(viral_d.get("thumbnail_image_prompt", script_d.get("topic_title", "story")), run_dir / "thumb.jpg", 1280, 720, "THUMBNAIL")
+        long_res, short_res = {}, {}
+        if render_videos:
+            scenes = script_d.get("scenes", [])
+            l_assets = []
+            for i, sc in enumerate(scenes, 1):
+                box.progress(0.32 + 0.25 * (i / max(1, len(scenes))), f"Long scene {i}/{len(scenes)} (image + voice)...")
+                im = gen_image(sc.get("visual_prompt", "cinematic"), run_dir / f"l_{i}.jpg", 1280, 720, f"Scene {i}")
+                au = gen_tts(sc.get("narration_text", ""), voice, run_dir / f"l_{i}.mp3")
+                l_assets.append({"image": str(im), "audio": str(au)})
+            box.progress(0.62, "Rendering 16:9 Long video (keep waiting or switch apps freely)...")
+            long_res = render_mp4(l_assets, run_dir / "long_16x9.mp4", 1280, 720)
+
+            s_scenes = script_d.get("short_clip", {}).get("scenes", []) or scenes[:6]
+            s_assets = []
+            for i, sc in enumerate(s_scenes, 1):
+                box.progress(0.75 + 0.12 * (i / max(1, len(s_scenes))), f"Short scene {i}/{len(s_scenes)} (image + voice)...")
+                im = gen_image(sc.get("visual_prompt", "vertical cinematic"), run_dir / f"s_{i}.jpg", 720, 1280, f"Short {i}")
+                au = gen_tts(sc.get("narration_text", ""), voice, run_dir / f"s_{i}.mp3")
+                s_assets.append({"image": str(im), "audio": str(au)})
+            box.progress(0.90, "Rendering 9:16 Short video...")
+            short_res = render_mp4(s_assets, run_dir / "short_9x16.mp4", 720, 1280)
+
+        pack = {
+            "niche": niche, "language": language, "providers": used,
+            "script": script_d, "viral": viral_d, "policy": policy_d, "monetization": mon_d,
+            "thumbnail_path": str(thumb), "long_result": long_res, "short_result": short_res,
+        }
+        pack["id"] = save_story(pack)
+        write_job_status({"state": "done", "message": "Complete video pack generated!", "progress": 1.0, "error": "", "pack": pack})
+    except Exception as e:
+        write_job_status({"state": "error", "message": "Generation failed.", "progress": 0.0, "error": str(e), "pack": None})
+
 # ============================================================
 # Streamlit Web Dashboard UI
 # ============================================================
@@ -540,45 +636,51 @@ tab_create, tab_yt, tab_monet, tab_hist = st.tabs(["1. Create Pack", "2. Link Yo
 
 with tab_create:
     st.title("1-Click YouTube Storytelling Web App")
-    if st.button("🚀 Generate Full Video Pack (4 AI Agents)", type="primary", use_container_width=True):
-        box = st.empty()
-        try:
-            script_d, viral_d, policy_d, mon_d, used = run_all_agents(niche, language, target_mins, custom_topic, box)
-            run_dir = OUTPUT_DIR / datetime.now().strftime("%Y%m%d_%H%M%S")
-            run_dir.mkdir(parents=True, exist_ok=True)
-            thumb = gen_image(viral_d.get("thumbnail_image_prompt", script_d.get("topic_title", "story")), run_dir / "thumb.jpg", 1280, 720, "THUMBNAIL")
-            long_res, short_res = {}, {}
-            if render_videos:
-                scenes = script_d.get("scenes", [])
-                l_assets = []
-                prog = box.progress(0, text="Generating Long scenes...")
-                for i, sc in enumerate(scenes, 1):
-                    im = gen_image(sc.get("visual_prompt", "cinematic"), run_dir / f"l_{i}.jpg", 1280, 720, f"Scene {i}")
-                    au = gen_tts(sc.get("narration_text", ""), voice, run_dir / f"l_{i}.mp3")
-                    l_assets.append({"image": str(im), "audio": str(au)})
-                    prog.progress(i / max(1, len(scenes)), text=f"Long scene {i}/{len(scenes)}")
-                box.info("Rendering 16:9 Long video...")
-                long_res = render_mp4(l_assets, run_dir / "long_16x9.mp4", 1280, 720)
+    st.caption("Background mode ON — आप बीच में दूसरा ऐप खोलें या फ़ोन लॉक करें, काम सर्वर पर चलता रहेगा।")
 
-                s_scenes = script_d.get("short_clip", {}).get("scenes", []) or scenes[:6]
-                s_assets = []
-                for i, sc in enumerate(s_scenes, 1):
-                    im = gen_image(sc.get("visual_prompt", "vertical cinematic"), run_dir / f"s_{i}.jpg", 720, 1280, f"Short {i}")
-                    au = gen_tts(sc.get("narration_text", ""), voice, run_dir / f"s_{i}.mp3")
-                    s_assets.append({"image": str(im), "audio": str(au)})
-                box.info("Rendering 9:16 Short video...")
-                short_res = render_mp4(s_assets, run_dir / "short_9x16.mp4", 720, 1280)
+    job = read_job_status()
+    is_running = (job.get("state") == "running")
 
-            pack = {
-                "niche": niche, "language": language, "providers": used,
-                "script": script_d, "viral": viral_d, "policy": policy_d, "monetization": mon_d,
-                "thumbnail_path": str(thumb), "long_result": long_res, "short_result": short_res,
-            }
-            pack["id"] = save_story(pack)
-            st.session_state["pack"] = pack
-            box.success("Complete video pack generated!")
-        except Exception as e:
-            box.error(f"Error: {e}")
+    col_btn1, col_btn2 = st.columns([3, 1])
+    start_clicked = col_btn1.button(
+        "🚀 Generate Full Video Pack (Runs in Background)",
+        type="primary",
+        disabled=is_running,
+        use_container_width=True,
+    )
+    if col_btn2.button("🔄 Refresh Status", use_container_width=True):
+        st.rerun()
+
+    if start_clicked:
+        lock = _get_job_lock()
+        with lock:
+            cur = read_job_status()
+            if cur.get("state") != "running":
+                secrets_env = _snapshot_secrets()
+                if not any(secrets_env.get(k) for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")):
+                    st.error("Add GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY in Secrets or sidebar first.")
+                else:
+                    write_job_status({"state": "running", "message": "Starting background job...", "progress": 0.02, "error": "", "pack": None})
+                    t = threading.Thread(
+                        target=_bg_worker,
+                        args=(niche, language, voice, target_mins, custom_topic, render_videos, secrets_env),
+                        daemon=True,
+                    )
+                    t.start()
+                    st.rerun()
+
+    job = read_job_status()
+    if job.get("state") == "running":
+        st.info(f"⏳ Background mein chal raha hai ({job.get('updated_at', '')}): {job.get('message', '')}")
+        st.progress(max(0.0, min(1.0, float(job.get("progress", 0.05)))))
+        st.caption("Ab aap doosra app khol sakte hain — wapas aakar **Refresh Status** dabayein ya wait karein.")
+        time.sleep(4)
+        st.rerun()
+    elif job.get("state") == "error":
+        st.error(f"Error: {job.get('error', 'Unknown error')}")
+    elif job.get("state") == "done" and job.get("pack"):
+        st.session_state["pack"] = job["pack"]
+        st.success(f"✅ Video pack ready! (Completed at {job.get('updated_at', '')})")
 
     pack = st.session_state.get("pack")
     if pack:
@@ -597,14 +699,18 @@ with tab_create:
             st.write("**Titles:**", pack["viral"].get("titles", []))
             st.text_area("SEO Description", value=f"{pack['monetization'].get('description_top_block','')}\n\n{pack['viral'].get('seo_description','')}\n\n{pack['viral'].get('chapters','')}", height=180)
         with c2:
-            if Path(pack["thumbnail_path"]).exists():
-                st.image(pack["thumbnail_path"], caption="Thumbnail Preview")
+            tp = pack.get("thumbnail_path", "")
+            if tp and Path(tp).exists():
+                st.image(tp, caption="Thumbnail Preview")
+                st.download_button("⬇️ Download Thumbnail", data=Path(tp).read_bytes(), file_name="thumbnail.jpg", mime="image/jpeg")
             lv = pack.get("long_result", {}).get("video_path", "")
             if lv and Path(lv).exists():
                 st.video(lv)
+                st.download_button("⬇️ Download 16:9 Long Video (MP4)", data=Path(lv).read_bytes(), file_name="long_16x9.mp4", mime="video/mp4")
             sv = pack.get("short_result", {}).get("video_path", "")
             if sv and Path(sv).exists():
                 st.video(sv)
+                st.download_button("⬇️ Download 9:16 Short (MP4)", data=Path(sv).read_bytes(), file_name="short_9x16.mp4", mime="video/mp4")
 
 with tab_yt:
     st.header("YouTube Linking & Safe Auto-Upload")
