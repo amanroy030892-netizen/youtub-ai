@@ -486,26 +486,82 @@ def build_ebook_pdf(stories: list[dict], out_pdf: Path, title: str) -> Path:
     return out_pdf
 
 
+def _ensure_yt_files() -> tuple[Path, Path]:
+    """Ensure client_secrets.json and token.json exist from uploads or Streamlit Secrets."""
+    cs_path = BASE_DIR / "client_secrets.json"
+    tok_path = BASE_DIR / "token.json"
+    cs_secret = get_secret("YOUTUBE_CLIENT_SECRETS_JSON")
+    if cs_secret and not cs_path.exists():
+        cs_path.write_text(cs_secret, encoding="utf-8")
+    tok_secret = get_secret("YOUTUBE_TOKEN_JSON")
+    if tok_secret and not tok_path.exists():
+        tok_path.write_text(tok_secret, encoding="utf-8")
+    return cs_path, tok_path
+
+
+def _yt_connected() -> bool:
+    _, tok_path = _ensure_yt_files()
+    return tok_path.exists() and tok_path.stat().st_size > 20
+
+
+def build_mobile_oauth_url(cs_path: Path) -> str:
+    """Create a Google OAuth consent URL usable directly on mobile (localhost redirect copy-back)."""
+    from google_auth_oauthlib.flow import Flow
+    flow = Flow.from_client_secrets_file(
+        str(cs_path),
+        scopes=["https://www.googleapis.com/auth/youtube.upload"],
+        redirect_uri="http://localhost",
+    )
+    auth_url, _ = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="true",
+        prompt="consent",
+    )
+    return auth_url
+
+
+def finish_mobile_oauth(cs_path: Path, tok_path: Path, pasted_url_or_code: str) -> str:
+    """Exchange pasted localhost redirect URL (or raw code) for a permanent refresh token."""
+    from urllib.parse import parse_qs, urlparse
+    from google_auth_oauthlib.flow import Flow
+
+    raw = pasted_url_or_code.strip()
+    if raw.startswith("http"):
+        qs = parse_qs(urlparse(raw).query)
+        auth_code = (qs.get("code") or [""])[0]
+    else:
+        auth_code = raw
+    if not auth_code:
+        raise ValueError("URL mein 'code=' nahi mila. Poora address bar URL copy karke paste karein.")
+
+    flow = Flow.from_client_secrets_file(
+        str(cs_path),
+        scopes=["https://www.googleapis.com/auth/youtube.upload"],
+        redirect_uri="http://localhost",
+    )
+    flow.fetch_token(code=auth_code)
+    tok_json = flow.credentials.to_json()
+    tok_path.write_text(tok_json, encoding="utf-8")
+    return tok_json
+
+
 def upload_youtube_api(video_path: Path, title: str, desc: str, tags: list[str], privacy: str, synthetic: bool, client_secrets_file: Path, token_file: Path) -> str:
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
-    from google_auth_oauthlib.flow import InstalledAppFlow
     from googleapiclient.discovery import build
     from googleapiclient.http import MediaFileUpload
 
     SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
-    creds = None
-    if token_file.exists():
-        creds = Credentials.from_authorized_user_file(str(token_file), SCOPES)
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
+    if not token_file.exists():
+        raise FileNotFoundError("YouTube abhi link nahi hai. Tab 2 mein jaakar 'Connect YouTube' complete karein.")
+    creds = Credentials.from_authorized_user_file(str(token_file), SCOPES)
+    if not creds.valid:
+        if creds.expired and creds.refresh_token:
             creds.refresh(Request())
+            token_file.write_text(creds.to_json(), encoding="utf-8")
         else:
-            if not client_secrets_file.exists():
-                raise FileNotFoundError("Upload client_secrets.json in the YouTube tab first.")
-            flow = InstalledAppFlow.from_client_secrets_file(str(client_secrets_file), SCOPES)
-            creds = flow.run_local_server(port=0)
-        token_file.write_text(creds.to_json(), encoding="utf-8")
+            raise RuntimeError("YouTube token expire ho gaya. Tab 2 mein dobara connect karein.")
+
     yt = build("youtube", "v3", credentials=creds)
     body = {
         "snippet": {"title": title[:100], "description": desc[:4900], "tags": tags[:20], "categoryId": "24"},
@@ -517,8 +573,6 @@ def upload_youtube_api(video_path: Path, title: str, desc: str, tags: list[str],
     while resp is None:
         _, resp = req.next_chunk()
     return resp.get("id", "")
-
-
 
 # ============================================================
 # Background Job Runner (survives mobile app switching / reload)
@@ -562,11 +616,11 @@ class _BgStatusBox:
 
 
 def _snapshot_secrets() -> dict[str, str]:
-    keys = ["GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "GEMINI_MODEL", "GROQ_MODEL", "OPENROUTER_MODEL", "HF_API_KEY", "AMAZON_AFFILIATE_TAG_IN"]
+    keys = ["GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "GEMINI_MODEL", "GROQ_MODEL", "OPENROUTER_MODEL", "HF_API_KEY", "AMAZON_AFFILIATE_TAG_IN", "YOUTUBE_CLIENT_SECRETS_JSON", "YOUTUBE_TOKEN_JSON"]
     return {k: get_secret(k) for k in keys if get_secret(k)}
 
 
-def _bg_worker(niche: str, language: str, voice: str, target_mins: float, custom_topic: str, render_videos: bool, secrets_env: dict[str, str]) -> None:
+def _bg_worker(niche: str, language: str, voice: str, target_mins: float, custom_topic: str, render_videos: bool, auto_upload: bool, auto_privacy: str, secrets_env: dict[str, str]) -> None:
     # Inject secrets into os.environ for thread-safe access outside Streamlit ScriptRunContext
     for k, v in secrets_env.items():
         if v:
@@ -607,6 +661,40 @@ def _bg_worker(niche: str, language: str, voice: str, target_mins: float, custom
             "thumbnail_path": str(thumb), "long_result": long_res, "short_result": short_res,
         }
         pack["id"] = save_story(pack)
+
+        # Optional 1-click Auto-Upload right after rendering completes
+        if auto_upload and policy_d.get("status") != "FAIL" and long_res.get("video_path"):
+            cs_p, tok_p = _ensure_yt_files()
+            if tok_p.exists():
+                try:
+                    box.progress(0.95, f"Auto-uploading 16:9 Long video to YouTube ({auto_privacy})...")
+                    long_id = upload_youtube_api(
+                        Path(long_res["video_path"]),
+                        viral_d.get("titles", [script_d.get("topic_title", "Story")])[0],
+                        f"{mon_d.get('description_top_block','')}\n\n{viral_d.get('seo_description','')}\n\n{viral_d.get('chapters','')}",
+                        viral_d.get("tags", []),
+                        auto_privacy,
+                        bool(policy_d.get("ai_disclosure_required", True)),
+                        cs_p,
+                        tok_p,
+                    )
+                    pack["youtube_long_id"] = long_id
+                    if short_res.get("video_path"):
+                        box.progress(0.98, f"Auto-uploading 9:16 Short to YouTube ({auto_privacy})...")
+                        short_id = upload_youtube_api(
+                            Path(short_res["video_path"]),
+                            viral_d.get("short_title", script_d.get("topic_title", "Short")[:55]),
+                            f"{viral_d.get('short_description', '')}\n\n#Shorts",
+                            viral_d.get("tags", [])[:12],
+                            auto_privacy,
+                            bool(policy_d.get("ai_disclosure_required", True)),
+                            cs_p,
+                            tok_p,
+                        )
+                        pack["youtube_short_id"] = short_id
+                except Exception as up_exc:
+                    pack["upload_error"] = str(up_exc)
+
         write_job_status({"state": "done", "message": "Complete video pack generated!", "progress": 1.0, "error": "", "pack": pack})
     except Exception as e:
         write_job_status({"state": "error", "message": "Generation failed.", "progress": 0.0, "error": str(e), "pack": None})
@@ -641,6 +729,18 @@ with tab_create:
     job = read_job_status()
     is_running = (job.get("state") == "running")
 
+    yt_ready = _yt_connected()
+    au1, au2 = st.columns([2, 1])
+    auto_upload = au1.checkbox(
+        "Auto-upload to YouTube right after video finishes",
+        value=yt_ready,
+        disabled=not yt_ready,
+        help="Link YouTube in Tab 2 first to enable 1-click auto-upload.",
+    )
+    auto_privacy = au2.selectbox("Privacy", ["private", "unlisted", "public"], index=0, key="tab1_priv")
+    if not yt_ready:
+        st.caption("ℹ️ Auto-upload ON karne ke liye pehle **Tab 2 (Link YouTube)** mein ek baar apna channel connect karein.")
+
     col_btn1, col_btn2 = st.columns([3, 1])
     start_clicked = col_btn1.button(
         "🚀 Generate Full Video Pack (Runs in Background)",
@@ -663,7 +763,7 @@ with tab_create:
                     write_job_status({"state": "running", "message": "Starting background job...", "progress": 0.02, "error": "", "pack": None})
                     t = threading.Thread(
                         target=_bg_worker,
-                        args=(niche, language, voice, target_mins, custom_topic, render_videos, secrets_env),
+                        args=(niche, language, voice, target_mins, custom_topic, render_videos, auto_upload, auto_privacy, secrets_env),
                         daemon=True,
                     )
                     t.start()
@@ -681,6 +781,12 @@ with tab_create:
     elif job.get("state") == "done" and job.get("pack"):
         st.session_state["pack"] = job["pack"]
         st.success(f"✅ Video pack ready! (Completed at {job.get('updated_at', '')})")
+        if job["pack"].get("youtube_long_id"):
+            st.success(f"📺 YouTube Long Uploaded! https://www.youtube.com/watch?v={job['pack']['youtube_long_id']}")
+        if job["pack"].get("youtube_short_id"):
+            st.success(f"📱 YouTube Short Uploaded! https://www.youtube.com/watch?v={job['pack']['youtube_short_id']}")
+        if job["pack"].get("upload_error"):
+            st.warning(f"YouTube auto-upload error: {job['pack']['upload_error']}")
 
     pack = st.session_state.get("pack")
     if pack:
@@ -713,20 +819,55 @@ with tab_create:
                 st.download_button("⬇️ Download 9:16 Short (MP4)", data=Path(sv).read_bytes(), file_name="short_9x16.mp4", mime="video/mp4")
 
 with tab_yt:
-    st.header("YouTube Linking & Safe Auto-Upload")
-    st.write("Upload your `client_secrets.json` (and optional `token.json` for cloud servers like Streamlit Community Cloud).")
-    cs_up = st.file_uploader("Upload client_secrets.json (from Google Cloud Console)", type=["json"])
-    if cs_up:
-        (BASE_DIR / "client_secrets.json").write_bytes(cs_up.getvalue())
-        st.success("client_secrets.json saved!")
-    tok_up = st.file_uploader("Upload token.json (generated once on PC for cloud auto-upload)", type=["json"])
-    if tok_up:
-        (BASE_DIR / "token.json").write_bytes(tok_up.getvalue())
-        st.success("token.json saved!")
+    st.header("YouTube Linking & Safe Auto-Upload (Mobile Friendly — No PC Needed!)")
+    cs_path, tok_path = _ensure_yt_files()
 
-    privacy = st.selectbox("Default Privacy Status (Recommended: private)", ["private", "unlisted", "public"])
+    if tok_path.exists():
+        st.success("✅ YouTube Channel Connected! Ab Tab 1 mein **Auto-upload** checkbox ON karke 1-click mein video banakar upload karein.")
+    else:
+        st.warning("YouTube abhi connected nahi hai. Niche 2 easy steps se **mobile par hi** connect karein:")
+
+    st.subheader("Step A: Upload client_secrets.json")
+    cs_up = st.file_uploader("Upload client_secrets.json (Google Cloud Console -> Desktop app OAuth JSON)", type=["json"], key="cs_uploader")
+    if cs_up:
+        cs_path.write_bytes(cs_up.getvalue())
+        st.success("client_secrets.json saved!")
+
+    st.subheader("Step B: Mobile Se 1-Time Login (Token Banayein)")
+    if cs_path.exists():
+        if st.button("🔗 Generate Google Login Link"):
+            try:
+                auth_url = build_mobile_oauth_url(cs_path)
+                st.session_state["yt_auth_url"] = auth_url
+            except Exception as e:
+                st.error(f"Error generating login link: {e}")
+
+        if st.session_state.get("yt_auth_url"):
+            st.markdown(f"1. **[👉 Tap Here to Sign in with Google]({st.session_state['yt_auth_url']})**")
+            st.caption("2. Allow karne ke baad browser `http://localhost/?code=...` kholega (page load na ho toh bilkul normal hai!). **Address bar se poora URL copy karo** aur niche paste karo:")
+            pasted = st.text_input("Paste localhost redirect URL (ya code) here", key="yt_paste_url")
+            if st.button("✅ Finish Connecting YouTube"):
+                try:
+                    tok_json = finish_mobile_oauth(cs_path, tok_path, pasted)
+                    st.success("🎉 YouTube Channel Connected Permanently!")
+                    st.download_button("⬇️ Download token.json (backup ke liye)", data=tok_json, file_name="token.json", mime="application/json")
+                    st.info("Reboot ke baad bhi linked rakhne ke liye `token.json` ka text Streamlit Secrets mein YOUTUBE_TOKEN_JSON ke roop mein save kar sakte hain.")
+                except Exception as e:
+                    st.error(f"Token error: {e}")
+    else:
+        st.caption("Step B tab khulega jab aap upar `client_secrets.json` upload kar denge.")
+
+    with st.expander("Ya purana token.json seedha upload karein"):
+        tok_up = st.file_uploader("Upload token.json", type=["json"], key="tok_uploader")
+        if tok_up:
+            tok_path.write_bytes(tok_up.getvalue())
+            st.success("token.json saved!")
+
+    st.divider()
+    st.subheader("Manual Upload (Current Ready Pack)")
+    privacy = st.selectbox("Default Privacy Status (Recommended: private)", ["private", "unlisted", "public"], key="tab2_priv")
     ai_flag = st.checkbox("Set 'Altered or synthetic content' disclosure (containsSyntheticMedia)", value=True)
-    if st.button("✅ Approve & Upload Current Pack to YouTube"):
+    if st.button("✅ Approve & Upload Current Pack to YouTube", use_container_width=True):
         p = st.session_state.get("pack")
         if not p:
             st.warning("Generate a pack in Tab 1 first.")
@@ -743,10 +884,10 @@ with tab_yt:
                     p["viral"].get("tags", []),
                     privacy,
                     ai_flag,
-                    BASE_DIR / "client_secrets.json",
-                    BASE_DIR / "token.json",
+                    cs_path,
+                    tok_path,
                 )
-                st.success(f"Uploaded as {privacy.upper()}! Video ID: {vid}")
+                st.success(f"Uploaded as {privacy.upper()}! https://www.youtube.com/watch?v={vid}")
             except Exception as e:
                 st.error(f"YouTube upload error: {e}")
 
