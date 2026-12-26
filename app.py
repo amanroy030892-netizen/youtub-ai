@@ -359,17 +359,35 @@ Return JSON:
 # Media Pipeline (TTS + Images + Ken Burns Video + PDF eBook)
 # ============================================================
 def gen_tts(text: str, voice: str, out_path: Path) -> Path:
+    """Generate voiceover via edge-tts with retries + alternate voice + gTTS fallback."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    async def _run():
-        await edge_tts.Communicate(text=text.strip() or "...", voice=voice).save(str(out_path))
-    try:
-        asyncio.run(_run())
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        try:
-            loop.run_until_complete(_run())
-        finally:
-            loop.close()
+    clean_text = text.strip() or "..."
+    alt_voice = "hi-IN-SwaraNeural" if voice.startswith("hi-") else "en-US-AriaNeural"
+    voices_to_try = [voice] if alt_voice == voice else [voice, alt_voice]
+
+    for v in voices_to_try:
+        for attempt in range(4):
+            try:
+                async def _run(_v=v):
+                    comm = edge_tts.Communicate(text=clean_text, voice=_v)
+                    await comm.save(str(out_path))
+                try:
+                    asyncio.run(_run())
+                except RuntimeError:
+                    loop = asyncio.new_event_loop()
+                    try:
+                        loop.run_until_complete(_run())
+                    finally:
+                        loop.close()
+                if out_path.exists() and out_path.stat().st_size > 1000:
+                    return out_path
+            except Exception:
+                time.sleep(1.5 * (attempt + 1))
+
+    # Rock-solid free fallback: gTTS (never fails due to Edge WebSocket blocks)
+    from gtts import gTTS
+    lang_code = "hi" if voice.startswith("hi-") else "en"
+    gTTS(text=clean_text, lang=lang_code, slow=False).save(str(out_path))
     return out_path
 
 

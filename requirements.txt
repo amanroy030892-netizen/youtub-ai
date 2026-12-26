@@ -1,7 +1,8 @@
 streamlit>=1.38.0
 python-dotenv>=1.0.1
 requests>=2.32.0
-edge-tts>=6.1.12
+edge-tts>=7.0.0
+gTTS>=2.5.3
 Pillow>=10.4.0
 moviepy>=1.0.3,<2.0.0
 imageio-ffmpeg>=0.5.1
