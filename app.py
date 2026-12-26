@@ -201,16 +201,16 @@ def list_stories(limit: int = 25) -> list[dict[str, Any]]:
 # Multi-Provider Free LLM Wrapper (Gemini -> Groq -> OpenRouter)
 # ============================================================
 def _extract_json(text: str) -> dict[str, Any]:
-    cleaned = text.strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     try:
-        return json.loads(cleaned)
+        return json.loads(cleaned, strict=False)
     except json.JSONDecodeError:
         m = re.search(r"(\{.*\})", cleaned, flags=re.DOTALL)
         if m:
-            return json.loads(m.group(1))
+            return json.loads(m.group(1), strict=False)
         raise ValueError("LLM did not return valid JSON.")
 
 
@@ -245,11 +245,17 @@ def llm_json(prompt: str, system_prompt: str = "Return ONLY valid JSON.", temper
                     r.raise_for_status()
                     raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
                 elif name == "groq":
-                    model = get_secret("GROQ_MODEL", "llama-3.3-70b-versatile")
+                    model = get_secret("GROQ_MODEL", "openai/gpt-oss-120b")
                     r = requests.post(
                         "https://api.groq.com/openai/v1/chat/completions",
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                        json={"model": model, "temperature": temperature, "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]},
+                        json={
+                            "model": model,
+                            "temperature": temperature,
+                            "max_tokens": 4096,
+                            "response_format": {"type": "json_object"},
+                            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
+                        },
                         timeout=90,
                     )
                     r.raise_for_status()
@@ -502,7 +508,7 @@ with st.sidebar:
     niche = st.selectbox("Niche", list(SUB_NICHES.keys()))
     language = st.radio("Language", ["Hindi", "English"], horizontal=True)
     voice = st.selectbox("Voice (edge-tts)", VOICE_PRESETS[language])
-    target_mins = st.slider("Length (mins)", 2.0, 5.5, 4.0, 0.5)
+    target_mins = st.slider("Length (mins)", 2.0, 5.5, 2.5, 0.5)
     custom_topic = st.text_input("Optional Topic Seed")
     render_videos = st.checkbox("Render MP4 Videos", value=True)
     st.divider()
