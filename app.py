@@ -419,7 +419,7 @@ def gen_image(prompt: str, out_path: Path, width: int = 1280, height: int = 720,
 
 
 def render_mp4(assets: list[dict], out_mp4: Path, width: int, height: int) -> dict[str, Any]:
-    from moviepy.editor import AudioFileClip, ImageClip, concatenate_videoclips
+    from moviepy.editor import AudioFileClip, VideoClip, concatenate_videoclips
     clips, auds = [], []
     for i, a in enumerate(assets):
         aud = AudioFileClip(a["audio"])
@@ -435,7 +435,7 @@ def render_mp4(assets: list[dict], out_mp4: Path, width: int, height: int) -> di
             x0, y0 = (_sw - cw) // 2, (_sh - ch) // 2
             crop = _arr[y0:y0+ch, x0:x0+cw]
             return np.array(Image.fromarray(crop).resize((width, height), Image.Resampling.BILINEAR))
-        clip = ImageClip(make_frame, duration=dur).set_audio(aud)
+        clip = VideoClip(make_frame, duration=dur).set_audio(aud)
         if i > 0:
             clip = clip.crossfadein(0.25)
         clips.append(clip)
